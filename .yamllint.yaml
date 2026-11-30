@@ -1,5 +1,8 @@
 ---
 extends: default
 rules:
+  # yamlfix does not wrap (see .yamlfix.toml), so long lines fail here and are
+  # broken by hand. Values with no spaces, such as image digests, can't be.
   line-length:
     max: 120
+    allow-non-breakable-inline-mappings: true

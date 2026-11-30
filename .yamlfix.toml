@@ -1,2 +1,3 @@
-line_length = 120
+# Effectively disables line wrapping; long lines are left as written.
+line_length = 100000
 sequence_style = "block_style"

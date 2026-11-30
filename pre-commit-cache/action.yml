@@ -1,0 +1,33 @@
+---
+name: Pre-commit cache
+description: Cache pre-commit hook environments, keyed on the hook configuration and flake.lock
+inputs:
+  prefix:
+    required: false
+    default: precommit
+    description: Cache key prefix; the key is PREFIX-OS-ARCH-HASH
+  restore-keys:
+    required: false
+    default: ''
+    description: Key prefixes to restore from when there is no exact match, one per line; defaults to PREFIX-OS-ARCH-
+outputs:
+  cache-hit:
+    description: Whether the cache was restored from an exact key match
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Cache pre-commit
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6
+      with:
+        path: ~/.cache/pre-commit
+        # The hook environments are built with the Nix shell's Python, which
+        # flake.nix and flake.lock decide and which differs by OS and CPU. A
+        # change to any of them must start a new cache: a restored exact match
+        # whose environments pre-commit cannot use is rebuilt on every run and
+        # never saved again.
+        key: >-
+          ${{ inputs.prefix }}-${{ runner.os }}-${{ runner.arch }}-${{
+          hashFiles('.pre-commit-config.yaml', 'flake.nix', 'flake.lock') }}
+        restore-keys: ${{ inputs.restore-keys || format('{0}-{1}-{2}-', inputs.prefix, runner.os, runner.arch) }}

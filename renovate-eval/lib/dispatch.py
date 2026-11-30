@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import quote
 
 from lib.common import VALID_LABELS
-from lib.inventory import is_renovate_author
+from lib.inventory import is_renovate_author, run_gh
 
 Run = Callable[..., subprocess.CompletedProcess]
 EVALUATED_LABEL = "renovate:evaluated"
@@ -296,9 +296,11 @@ def read_pr_head(pr_number: int, *, run: Run) -> str:
     """Read a PR's current head, failing loudly when GitHub cannot be read.
 
     A transient API failure must not look like a moved head, which would skip
-    the evaluation and report success.
+    the evaluation and report success. GitHub's transient errors are retried
+    first, because a failed read fails the evaluation and ends the pass chain.
     """
-    result = run(
+    result, detail = run_gh(
+        run,
         [
             "gh",
             "pr",
@@ -309,15 +311,13 @@ def read_pr_head(pr_number: int, *, run: Run) -> str:
             "-q",
             ".headRefOid",
         ],
-        capture_output=True,
-        text=True,
         timeout=30,
-        check=False,
     )
     head = (result.stdout or "").strip()
     if result.returncode != 0 or not head:
-        detail = (result.stderr or "").strip() or "no output"
-        raise RuntimeError(f"failed to read head of PR #{pr_number}: {detail}")
+        raise RuntimeError(
+            f"failed to read head of PR #{pr_number}: {detail or 'no output'}"
+        )
     return head
 
 

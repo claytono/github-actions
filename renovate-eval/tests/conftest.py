@@ -8,6 +8,24 @@ import tempfile
 
 import pytest
 
+# A git hook gets these from git. From a linked worktree they hold absolute
+# paths into the committing repository, so a test's own git commands would
+# act on that repository instead of the test's.
+_GIT_REPOSITORY_VARIABLES = (
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_WORK_TREE",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_git_from_the_caller(monkeypatch):
+    for name in _GIT_REPOSITORY_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
+
 
 @pytest.fixture
 def valid_eval_data() -> dict:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -30,15 +31,49 @@ DISQUALIFYING_LABELS = {
 Run = Callable[..., subprocess.CompletedProcess]
 
 
+# GitHub answers an overloaded or timed-out request with a 5xx status, or for
+# GraphQL with this message. Both usually succeed when tried again.
+_TRANSIENT_GH_ERROR = re.compile(
+    r"HTTP 5\d\d\b|Something went wrong while executing your query"
+)
+_GH_RETRY_DELAYS_SECONDS = (10, 30)
+_sleep = time.sleep
+
+
+def run_gh(
+    run: Run,
+    command: list[str],
+    *,
+    timeout: int,
+) -> tuple[subprocess.CompletedProcess, str]:
+    """Run a read-only gh command, retrying GitHub's transient errors."""
+    for delay in (*_GH_RETRY_DELAYS_SECONDS, None):
+        result = run(command, capture_output=True, text=True, timeout=timeout)
+        if result.returncode == 0:
+            return result, ""
+        detail = (
+            (result.stderr or "").strip()
+            or (result.stdout or "").strip()
+            or "no output"
+        )
+        if delay is None or not _TRANSIENT_GH_ERROR.search(detail):
+            return result, detail
+        print(
+            f"{' '.join(command)} failed: {detail}; retrying in {delay} seconds",
+            file=sys.stderr,
+        )
+        _sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def _run_json(
     run: Run,
     command: list[str],
     *,
     timeout: int = 30,
 ) -> Any:
-    result = run(command, capture_output=True, text=True, timeout=timeout)
+    result, detail = run_gh(run, command, timeout=timeout)
     if result.returncode != 0:
-        detail = result.stderr.strip() or result.stdout.strip() or "no output"
         raise RuntimeError(f"{' '.join(command)} failed: {detail}")
     try:
         return json.loads(result.stdout)
@@ -47,11 +82,10 @@ def _run_json(
 
 
 def _run_text(run: Run, command: list[str], *, timeout: int = 30) -> str:
-    result = run(command, capture_output=True, text=True, timeout=timeout)
+    result, detail = run_gh(run, command, timeout=timeout)
     value = result.stdout.strip()
     if result.returncode != 0 or not value:
-        detail = result.stderr.strip() or value or "no output"
-        raise RuntimeError(f"{' '.join(command)} failed: {detail}")
+        raise RuntimeError(f"{' '.join(command)} failed: {detail or 'no output'}")
     return value
 
 
@@ -201,7 +235,7 @@ def _required_checks(run: Run, pr_number: int) -> dict[str, Any]:
         "name,bucket,state,workflow,link",
     ]
     try:
-        result = run(command, capture_output=True, text=True, timeout=30)
+        result, _ = run_gh(run, command, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
         _report_unknown_checks(pr_number, e)
         return {"state": "unknown", "checks": []}
@@ -468,6 +502,21 @@ def _inventory_pr(
     }
 
 
+def _with_merge_state(run: Run, pr: dict[str, Any]) -> dict[str, Any]:
+    """Add the PR's mergeStateStatus, or leave it unknown if GitHub fails."""
+    number = int(pr["number"])
+    try:
+        view = _run_json(
+            run, ["gh", "pr", "view", str(number), "--json", "mergeStateStatus"]
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"PR #{number}: merge state unknown: {exc}", file=sys.stderr)
+        return pr
+    if not isinstance(view, dict):
+        return pr
+    return {**pr, "mergeStateStatus": view.get("mergeStateStatus")}
+
+
 def build_inventory(
     *,
     pr_number: int | None = None,
@@ -489,16 +538,27 @@ def build_inventory(
         gh_repo_view_command("--json", "nameWithOwner", "-q", ".nameWithOwner"),
     )
 
-    fields = (
+    # GitHub works out mergeStateStatus for each PR while answering, which
+    # makes it most of the cost of listing every open PR and can push the
+    # list past GitHub's query time limit. The list leaves it out, and each
+    # Renovate PR's is fetched on its own while classifying.
+    list_fields = (
         "number,title,url,author,state,isDraft,isCrossRepository,"
         "baseRefName,baseRefOid,headRefOid,"
         "changedFiles,files,labels,"
-        "mergeable,mergeStateStatus,autoMergeRequest,comments"
+        "mergeable,autoMergeRequest,comments"
     )
     if pr_number is not None:
         pr = _run_json(
             run,
-            ["gh", "pr", "view", str(pr_number), "--json", fields],
+            [
+                "gh",
+                "pr",
+                "view",
+                str(pr_number),
+                "--json",
+                f"{list_fields},mergeStateStatus",
+            ],
         )
         if not isinstance(pr, dict):
             raise RuntimeError("gh pr view returned invalid PR data")
@@ -515,7 +575,7 @@ def build_inventory(
                 "--state",
                 "open",
                 "--json",
-                fields,
+                list_fields,
                 "--limit",
                 "9999",
             ],
@@ -530,6 +590,8 @@ def build_inventory(
         fingerprint.prefetch(prs)
 
     def classify(pr: dict[str, Any]) -> dict[str, Any]:
+        if "mergeStateStatus" not in pr:
+            pr = _with_merge_state(run, pr)
         pr = _complete_bounded_collections(run, repository, pr)
         return _inventory_pr(
             run,

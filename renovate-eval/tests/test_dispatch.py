@@ -7,6 +7,7 @@ import subprocess
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from lib import inventory as inventory_module
 from lib.dispatch import (
     apply_repair,
     classify,
@@ -505,11 +506,14 @@ def test_read_pr_head_returns_current_head():
     ("returncode", "stdout", "stderr", "detail"),
     [
         (1, "", "HTTP 502", "HTTP 502"),
+        (1, "", "HTTP 404: Not Found", "HTTP 404: Not Found"),
         (0, "", "", "no output"),
         (1, None, None, "no output"),
     ],
 )
-def test_read_pr_head_fails_loudly(returncode, stdout, stderr, detail):
+def test_read_pr_head_fails_loudly(returncode, stdout, stderr, detail, monkeypatch):
+    monkeypatch.setattr(inventory_module, "_sleep", lambda delay: None)
+
     def run(command, **kwargs):
         return subprocess.CompletedProcess(
             command, returncode, stdout=stdout, stderr=stderr
@@ -517,6 +521,24 @@ def test_read_pr_head_fails_loudly(returncode, stdout, stderr, detail):
 
     with pytest.raises(RuntimeError, match=f"failed to read head of PR #7: {detail}"):
         read_pr_head(7, run=run)
+
+
+def test_read_pr_head_retries_a_transient_github_error(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(inventory_module, "_sleep", sleeps.append)
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="HTTP 502: 502 Bad Gateway"
+            )
+        return subprocess.CompletedProcess(command, 0, stdout="abc123\n", stderr="")
+
+    assert read_pr_head(7, run=run) == "abc123"
+    assert len(calls) == 2
+    assert sleeps == [10]
 
 
 @pytest.mark.parametrize("checks", ["pending", "unknown"])

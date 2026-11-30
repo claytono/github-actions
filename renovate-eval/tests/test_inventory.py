@@ -130,8 +130,13 @@ class FakeGh:
                 command, 0, stdout=json.dumps(pr), stderr=""
             )
         if command[:3] == ["gh", "pr", "list"]:
+            fields = command[command.index("--json") + 1].split(",")
+            listed = [
+                {key: value for key, value in pr.items() if key in fields}
+                for pr in self.prs
+            ]
             return subprocess.CompletedProcess(
-                command, 0, stdout=json.dumps(self.prs), stderr=""
+                command, 0, stdout=json.dumps(listed), stderr=""
             )
         if command[:3] == ["gh", "pr", "checks"]:
             checks = self.checks[int(command[3])]
@@ -363,6 +368,150 @@ def test_inventory_reports_a_gh_that_cannot_run(capsys):
     inventory_module.build_inventory(pr_number=123, now=NOW, run=fail)
 
     assert "PR #123: required checks unknown: Command" in capsys.readouterr().err
+
+
+def test_inventory_lists_without_merge_state_and_reads_it_per_pr():
+    fake_gh = FakeGh([pr_data(mergeStateStatus="BEHIND")])
+
+    result = build_inventory(now=NOW, run=fake_gh)
+
+    list_command = next(
+        command for command in fake_gh.commands if command[:3] == ["gh", "pr", "list"]
+    )
+    list_fields = list_command[list_command.index("--json") + 1].split(",")
+    assert "mergeStateStatus" not in list_fields
+    assert ["gh", "pr", "view", "123", "--json", "mergeStateStatus"] in (
+        fake_gh.commands
+    )
+    assert result["prs"][0]["merge_state_status"] == "BEHIND"
+    assert "merge state is not clean (BEHIND)" in result["prs"][0]["reasons"]
+
+
+class FailingMergeStateGh(FakeGh):
+    def __init__(self, prs, *, response):
+        super().__init__(prs)
+        self.response = response
+
+    def __call__(self, command, **kwargs):
+        if command[:3] == ["gh", "pr", "view"] and command[-1] == "mergeStateStatus":
+            self.commands.append(command)
+            return self.response
+        return super().__call__(command, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        subprocess.CompletedProcess([], 1, stdout="", stderr="HTTP 404: Not Found"),
+        subprocess.CompletedProcess([], 0, stdout="[]", stderr=""),
+    ],
+)
+def test_inventory_leaves_merge_state_unknown_when_it_cannot_be_read(response, capsys):
+    fake_gh = FailingMergeStateGh([pr_data()], response=response)
+
+    result = build_inventory(now=NOW, run=fake_gh)
+
+    record = result["prs"][0]
+    assert record["merge_state_status"] == "UNKNOWN"
+    assert record["safety_qualified"] is False
+    assert "merge state is not clean (UNKNOWN)" in record["reasons"]
+    if response.returncode:
+        assert "PR #123: merge state unknown" in capsys.readouterr().err
+
+
+class FlakyListGh(FakeGh):
+    def __init__(self, prs, *, failures, error):
+        super().__init__(prs)
+        self.failures = failures
+        self.error = error
+        self.list_attempts = 0
+
+    def __call__(self, command, **kwargs):
+        if command[:3] == ["gh", "pr", "list"]:
+            self.list_attempts += 1
+            if self.list_attempts <= self.failures:
+                self.commands.append(command)
+                return subprocess.CompletedProcess(
+                    command, 1, stdout="", stderr=self.error
+                )
+        return super().__call__(command, **kwargs)
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    delays = []
+    monkeypatch.setattr(inventory_module, "_sleep", delays.append)
+    return delays
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "HTTP 502: 502 Bad Gateway (https://api.github.com/graphql)",
+        (
+            "GraphQL: Something went wrong while executing your query. This may "
+            "be the result of a timeout, or it could be a GitHub bug."
+        ),
+    ],
+)
+def test_inventory_retries_transient_github_errors(error, sleeps, capsys):
+    fake_gh = FlakyListGh([pr_data()], failures=2, error=error)
+
+    result = build_inventory(now=NOW, run=fake_gh)
+
+    assert [pr["number"] for pr in result["prs"]] == [123]
+    assert fake_gh.list_attempts == 3
+    assert sleeps == [10, 30]
+    assert "retrying in 10 seconds" in capsys.readouterr().err
+
+
+class FlakyChecksGh(FakeGh):
+    def __init__(self, prs):
+        super().__init__(prs)
+        self.checks_attempts = 0
+
+    def __call__(self, command, **kwargs):
+        if command[:3] == ["gh", "pr", "checks"]:
+            self.checks_attempts += 1
+            if self.checks_attempts == 1:
+                self.commands.append(command)
+                return subprocess.CompletedProcess(
+                    command, 1, stdout="", stderr="HTTP 502: 502 Bad Gateway"
+                )
+        return super().__call__(command, **kwargs)
+
+
+def test_inventory_retries_a_transient_required_checks_error(sleeps):
+    fake_gh = FlakyChecksGh([pr_data()])
+
+    result = build_inventory(now=NOW, run=fake_gh)
+
+    assert fake_gh.checks_attempts == 2
+    assert sleeps == [10]
+    assert result["prs"][0]["required_checks"] == {"state": "passing"}
+    assert result["prs"][0]["safety_qualified"] is True
+
+
+def test_inventory_gives_up_after_three_transient_github_errors(sleeps):
+    fake_gh = FlakyListGh(
+        [pr_data()], failures=3, error="HTTP 503: Service Unavailable"
+    )
+
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        build_inventory(now=NOW, run=fake_gh)
+
+    assert fake_gh.list_attempts == 3
+    assert sleeps == [10, 30]
+
+
+def test_inventory_does_not_retry_other_github_errors(sleeps):
+    fake_gh = FlakyListGh([pr_data()], failures=1, error="HTTP 401: Bad credentials")
+
+    with pytest.raises(RuntimeError, match="HTTP 401"):
+        build_inventory(now=NOW, run=fake_gh)
+
+    assert fake_gh.list_attempts == 1
+    assert sleeps == []
 
 
 def test_inventory_filters_non_renovate_prs_before_per_pr_reads():

@@ -20,6 +20,31 @@ post the rendered report plus labels back to the PR.
 See [renovate-eval/README.md](renovate-eval/README.md) for inputs, auth, and
 local CLI usage.
 
+## pre-commit-cache
+
+`pre-commit-cache` caches `~/.cache/pre-commit` for a job that runs pre-commit
+inside `nix develop`. The hook environments are built with the Nix shell's
+Python, so the key covers everything that decides it: `.pre-commit-config.yaml`,
+`flake.nix`, `flake.lock`, and the runner's OS and CPU. Otherwise a Nix update
+leaves cached environments that pre-commit throws away and rebuilds on every
+run, and because the key still matches, the fresh ones are never saved. With
+them in the key, the first successful run after a change saves a new cache.
+
+Use it after checking out the repository, since the key hashes files in it:
+
+```yaml
+- uses: actions/checkout@SHA # v6
+- uses: claytono/github-actions/pre-commit-cache@SHA # main
+```
+
+Pin it to a commit; Renovate moves the pin.
+
+- `prefix`: the key is `PREFIX-OS-ARCH-HASH`. Defaults to `precommit`. Give jobs
+  that cache different hooks different prefixes.
+- `restore-keys`: prefixes to fall back to when there is no exact match, one per
+  line. Defaults to `PREFIX-OS-ARCH-`.
+- Output `cache-hit`: whether the exact key was restored.
+
 ## tailscale-ssh
 
 `tailscale-ssh` enables Tailscale SSH access to a running GitHub Actions runner.

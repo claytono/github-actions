@@ -16,12 +16,9 @@ jobs:
         uses: cachix/install-nix-action@616559265b40713947b9c190a8ff4b507b5df49b  # v31
         with:
           github_access_token: ${{ github.token }}
+      # The local copy, so a change to the action is tested before other
+      # repositories move their pins to it.
       - name: Cache pre-commit
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5
-        with:
-          path: ~/.cache/pre-commit
-          key: precommit-${{ hashFiles('.pre-commit-config.yaml') }}
-          restore-keys: |
-            precommit-
+        uses: ./pre-commit-cache
       - name: Run lint
         run: nix develop --command ./scripts/lint --all-files

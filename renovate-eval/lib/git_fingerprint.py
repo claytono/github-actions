@@ -9,6 +9,7 @@ inventory and the evaluator both fingerprint from a cached partial clone.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -76,9 +77,37 @@ class GitFingerprinter:
         return self._execute(["git", *GIT_AUTH, "-C", self.path, *args], timeout)
 
     def _ensure_clone(self) -> bool:
-        if self._cloned or os.path.isdir(os.path.join(self.path, ".git")):
-            self._cloned = True
+        if self._cloned:
             return True
+        git_dir = os.path.join(self.path, ".git")
+        if os.path.isdir(git_dir):
+            # Every later step fetches from origin, so a cached clone is usable
+            # only if git accepts it and it still knows origin. macOS clears
+            # old files from $TMPDIR but leaves the directories, which can
+            # leave a .git that git rejects or one without its config.
+            try:
+                check = self.run(
+                    [
+                        "git",
+                        *GIT_AUTH,
+                        "--git-dir",
+                        git_dir,
+                        "remote",
+                        "get-url",
+                        "origin",
+                    ],
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                    env=isolated_git_env(),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                # git could not run, which says nothing about the clone.
+                return False
+            if check.returncode == 0:
+                self._cloned = True
+                return True
+            shutil.rmtree(self.path, ignore_errors=True)
         try:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
         except OSError:

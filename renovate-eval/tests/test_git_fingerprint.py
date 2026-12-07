@@ -134,8 +134,48 @@ def test_existing_clone_is_reused(origin, tmp_path):
 
     reused.run = run
 
+    assert reused.prefetch([_pr(origin)]) is True
     assert reused(_pr(origin)) == origin["fingerprint"]
     assert not any("clone" in command for command in commands)
+
+
+def test_emptied_clone_is_replaced(origin, tmp_path):
+    # macOS removes old files from $TMPDIR but leaves the directories, so the
+    # cached clone keeps a .git directory that git no longer accepts.
+    _fingerprinter(origin, tmp_path).prefetch([_pr(origin)])
+    git_dir = tmp_path / "cache" / "owner" / "repo" / ".git"
+    for path in git_dir.rglob("*"):
+        if path.is_file():
+            path.unlink()
+    assert git_dir.is_dir()
+
+    assert _fingerprinter(origin, tmp_path)(_pr(origin)) == origin["fingerprint"]
+
+
+def test_clone_without_its_config_is_replaced(origin, tmp_path):
+    # git still accepts a .git without config, but it no longer knows origin.
+    _fingerprinter(origin, tmp_path).prefetch([_pr(origin)])
+    config = tmp_path / "cache" / "owner" / "repo" / ".git" / "config"
+    config.unlink()
+
+    assert _fingerprinter(origin, tmp_path).prefetch([_pr(origin)]) is True
+    assert config.is_file()
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("no git"), subprocess.TimeoutExpired("git", 30)]
+)
+def test_clone_is_kept_when_git_cannot_check_it(origin, tmp_path, error):
+    _fingerprinter(origin, tmp_path).prefetch([_pr(origin)])
+    fingerprint = _fingerprinter(origin, tmp_path)
+
+    def run(command, **kwargs):
+        raise error
+
+    fingerprint.run = run
+
+    assert fingerprint.prefetch([_pr(origin)]) is False
+    assert (tmp_path / "cache" / "owner" / "repo" / ".git" / "config").is_file()
 
 
 def test_git_commands_authenticate_through_gh(origin, tmp_path):

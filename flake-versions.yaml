@@ -6,12 +6,12 @@ actionlint: 1.7.12
 bash-interactive: 5.3p20
 git: 2.56.1
 jq: 1.8.2
-nodejs: 24.22.3
+nodejs: 24.24.0
 pre-commit: 4.7.0
-python3: 3.14.10-env
-renovate: 44.262.1
+python3: 3.14.11-env
+renovate: 45.39.3
 shfmt: 3.15.0
-uv: 0.13.13
+uv: 0.14.0
 yamlfix: 1.19.1
 yamllint: 1.38.0
 zizmor: 1.33.1
